@@ -8,14 +8,35 @@
     검증 단계에서는 TX_ENABLE = False(dry-run) 권장.
 """
 import ctypes as C
+import os
 import signal
+import subprocess
 import sys
+import threading
 import time
 
 TX_ENABLE   = True          # False = dry-run(송출 없이 출력)
 PERIOD_SEC  = 1.0
 FRAME_MAX   = 200
 EPS_ERR_U16 = 0xFFFF
+
+# ── 카메라 이미지 비콘 (선택 기능) ────────────────────────────────────────
+# 필수 3항목(CMD/VB/OT-OH) 텔레메트리는 그대로 1초 주기로 유지하고, 그 사이에
+# 이미지 조각을 한 프레임씩 끼워 보낸다. 촬영은 느리고(수백ms~수초) 실패할
+# 수도 있으므로 별도 스레드에서 미리 찍어두고, 메인 루프는 이미 준비된
+# 조각을 보내기만 한다 — 텔레메트리 주기를 절대 막지 않기 위함.
+IMG_ENABLE       = True
+IMG_WIDTH        = 32
+IMG_HEIGHT       = 32
+IMG_CAPTURE_SEC  = 15                 # 이 주기로 재촬영
+IMG_MAGIC        = b"IMG2"            # 우리 팀 전용 식별자(다른 팀 IMG 프로토콜과 구분)
+IMG_CHUNK        = 192                # 프레임당 그레이스케일 데이터 바이트 수
+IMG_CAPTURE_CMDS = ["libcamera-still", "rpicam-still"]  # 배포판에 따라 이름이 다름
+IMG_TMP_PATH     = "/tmp/_eps_beacon_cap.yuv"
+
+_img_lock = threading.Lock()
+_img_fragments = []   # 최신 촬영분의 [프레임bytes, ...]
+_img_send_pos = 0
 
 # ── 라이브러리 로드(실행 파일 옆에 .so 배치) ──────────────────────────────
 eps = C.CDLL("./libepsbat.so")
@@ -107,6 +128,77 @@ def read_obc_env():
     return None, None
 
 
+def capture_grayscale(width, height):
+    """카메라로 촬영해 width x height 흑백(raw) bytes 반환, 실패 시 None.
+
+    YUV420으로 찍으면 앞쪽 width*height 바이트가 그대로 밝기(Y) 평면이라
+    별도 이미지 라이브러리 없이 그레이스케일 원본을 바로 얻을 수 있다.
+    """
+    size = width * height
+    for cmd in IMG_CAPTURE_CMDS:
+        try:
+            subprocess.run(
+                [cmd, "--width", str(width), "--height", str(height),
+                 "--encoding", "yuv420", "-n", "-t", "300",
+                 "--output", IMG_TMP_PATH],
+                check=True, timeout=8,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        try:
+            with open(IMG_TMP_PATH, "rb") as f:
+                data = f.read(size)
+        except OSError:
+            return None
+        finally:
+            try:
+                os.remove(IMG_TMP_PATH)
+            except OSError:
+                pass
+        if len(data) == size:
+            return data
+    return None
+
+
+def build_image_fragments(gray, width, height, chunk=IMG_CHUNK):
+    """그레이스케일 bytes를 [IMG_MAGIC + width + height + total + idx + data] 프레임들로 분할."""
+    total = (len(gray) + chunk - 1) // chunk
+    frags = []
+    for i in range(total):
+        part = gray[i * chunk:(i + 1) * chunk]
+        header = IMG_MAGIC + bytes([width & 0xFF, height & 0xFF,
+                                    total & 0xFF, i & 0xFF])
+        frags.append(header + part)
+    return frags
+
+
+def _capture_loop():
+    global _img_fragments
+    while _run:
+        gray = capture_grayscale(IMG_WIDTH, IMG_HEIGHT)
+        if gray is not None:
+            frags = build_image_fragments(gray, IMG_WIDTH, IMG_HEIGHT)
+            with _img_lock:
+                _img_fragments = frags
+        else:
+            print("(!) 카메라 촬영 실패 — 이번 주기는 이미지 프레임 생략")
+        for _ in range(int(IMG_CAPTURE_SEC * 10)):
+            if not _run:
+                return
+            time.sleep(0.1)
+
+
+def next_image_frame():
+    """텔레메트리 루프가 매 사이클 호출 — 준비된 조각 중 하나를 순환 반환."""
+    global _img_send_pos
+    with _img_lock:
+        if not _img_fragments:
+            return None
+        frag = _img_fragments[_img_send_pos % len(_img_fragments)]
+        _img_send_pos += 1
+        return frag
+
+
 def build_telemetry(seq, cmd_count):
     obc_t, obc_h = read_obc_env()
     ot = "ERR" if obc_t is None else "%.1f" % obc_t
@@ -139,7 +231,11 @@ def send_frame(payload):
             if rc != 0:
                 return -1
         else:
-            print("[DRY-RUN TX %d B] %s" % (len(chunk), chunk.decode("ascii")))
+            try:
+                text = chunk.decode("ascii")
+            except UnicodeDecodeError:
+                text = chunk.hex()   # 이미지 프레임처럼 순수 ASCII가 아닌 경우
+            print("[DRY-RUN TX %d B] %s" % (len(chunk), text))
     return 0
 
 
@@ -151,6 +247,8 @@ def main():
         return 1
     if hdc.hdc1080_init(0, 0) != 0:  # 14bit/14bit
         print("(!) HDC1080 init 실패 — OT/OH 는 ERR 로 표기됩니다.")
+    if IMG_ENABLE:
+        threading.Thread(target=_capture_loop, daemon=True).start()
     seq = 0
     cmd_count = 0
     while _run:
@@ -158,6 +256,10 @@ def main():
         cmd_count += drain_rx_command_count()
         if send_frame(build_telemetry(seq, cmd_count)) != 0:
             print("TX error (seq=%d)" % seq)
+        if IMG_ENABLE:
+            frag = next_image_frame()
+            if frag is not None and send_frame(frag) != 0:
+                print("TX error (image frag, seq=%d)" % seq)
         seq += 1
         dt = PERIOD_SEC - (time.monotonic() - t0)
         if dt > 0:
