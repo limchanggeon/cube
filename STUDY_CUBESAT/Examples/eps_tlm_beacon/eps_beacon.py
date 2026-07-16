@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 
-TX_ENABLE   = True          # False = dry-run(송출 없이 출력)
+TX_ENABLE   = "--dry" not in sys.argv[1:]  # start_beacon.sh --dry 와 동일하게 CLI로 전환
 PERIOD_SEC  = 1.0
 FRAME_MAX   = 200
 EPS_ERR_U16 = 0xFFFF
@@ -26,9 +26,9 @@ EPS_ERR_U16 = 0xFFFF
 # 수도 있으므로 별도 스레드에서 미리 찍어두고, 메인 루프는 이미 준비된
 # 조각을 보내기만 한다 — 텔레메트리 주기를 절대 막지 않기 위함.
 IMG_ENABLE       = True
-IMG_WIDTH        = 32
-IMG_HEIGHT       = 32
-IMG_CAPTURE_SEC  = 15                 # 이 주기로 재촬영
+IMG_WIDTH        = 64                 # 카메라(rpicam-still)가 64x64 미만은 내부적으로
+IMG_HEIGHT       = 64                 # 64x64로 올림해버려서 그대로 요청 해상도로 사용
+IMG_CAPTURE_SEC  = 30                 # 이 주기로 재촬영(한 바퀴 전송 시간보다 여유있게)
 IMG_MAGIC        = b"IMG2"            # 우리 팀 전용 식별자(다른 팀 IMG 프로토콜과 구분)
 IMG_CHUNK        = 192                # 프레임당 그레이스케일 데이터 바이트 수
 IMG_CAPTURE_CMDS = ["libcamera-still", "rpicam-still"]  # 배포판에 따라 이름이 다름
@@ -173,13 +173,15 @@ def build_image_fragments(gray, width, height, chunk=IMG_CHUNK):
 
 
 def _capture_loop():
-    global _img_fragments
+    global _img_fragments, _img_send_pos
     while _run:
         gray = capture_grayscale(IMG_WIDTH, IMG_HEIGHT)
         if gray is not None:
             frags = build_image_fragments(gray, IMG_WIDTH, IMG_HEIGHT)
             with _img_lock:
                 _img_fragments = frags
+                _img_send_pos = 0  # 새 촬영본은 항상 조각 0번부터 깨끗하게 다시 시작
+                                    # (전송 도중 재촬영으로 두 장이 섞이는 것 방지)
         else:
             print("(!) 카메라 촬영 실패 — 이번 주기는 이미지 프레임 생략")
         for _ in range(int(IMG_CAPTURE_SEC * 10)):
